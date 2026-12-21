@@ -28,18 +28,28 @@ DEFAULT_ADAPTIVE_CONFIG: dict[str, dict] = {
         "up_hysteresis": 0.0,
         "down_hysteresis": -0.25,
         "ceiling_coeff": 0,
+        "tail_weight": 0.0,
+        "warmup_batches": 4,
+        "update_interval": 3,
     },
     "8": {
         "candidate_steps": [0, 1, 3],
         "up_hysteresis": 0.0,
-        "down_hysteresis": 0.0,
+        "down_hysteresis": -0.15,
         "ceiling_coeff": 0,
+        "tail_weight": 0.35,
+        "warmup_batches": 3,
+        "update_interval": 2,
     },
     "32": {
         "candidate_steps": [0, 1],
         "up_hysteresis": 0.0,
         "down_hysteresis": 0.0,
         "ceiling_coeff": 0,
+        "tail_weight": 0.5,
+        "warmup_batches": 2,
+        "update_interval": 2,
+        "initial_steps": 0,
     },
     "64": {
         "candidate_steps": [0],
@@ -160,21 +170,43 @@ class AdaptiveStepSlot:
         assert len(candidates) >= 1, "candidate_steps must have at least 1 value"
         self.candidate_steps = candidates
 
-        self.ema_alpha = cfg.get("ema_alpha", 0.2)
+        self.ema_alpha = cfg.get("ema_alpha", 0.3)
         self.update_interval = cfg.get("update_interval", 5)
         self.warmup_batches = cfg.get("warmup_batches", 10)
         self.down_hysteresis = cfg.get("down_hysteresis", -0.25)
         self.up_hysteresis = cfg.get("up_hysteresis", 0.0)
         self.ceiling_coeff = cfg.get("ceiling_coeff", 0)
+        self.tail_weight = float(cfg.get("tail_weight", 0.0))
+        self.zero_externality_threshold = float(
+            cfg.get("zero_externality_threshold", 0.4)
+        )
 
-        if initial_steps in self.candidate_steps:
-            self.current_steps = initial_steps
+        slot_initial = cfg.get("initial_steps", initial_steps)
+        if slot_initial in self.candidate_steps:
+            self.current_steps = slot_initial
         else:
             self.current_steps = self.candidate_steps[len(self.candidate_steps) // 2]
 
         # Initialize EMA at current steps - 1 (neutral starting point)
         self.ema_accept_len = float(self.current_steps - 1)
         self._batch_count = 0
+        self._zero_probe_backoff = 1
+        self._zero_batches_waited = 0
+        self._probed_from_zero = False
+
+    def _effective_accept_len(self, num_correct_drafts_per_req: list[int]) -> float:
+        """Distribution-aware acceptance score that penalizes mixed-workload tail regressions."""
+        n = len(num_correct_drafts_per_req)
+        batch_avg = sum(num_correct_drafts_per_req) / n
+        if self.tail_weight <= 0.0 or n < 2:
+            return batch_avg
+        ordered = sorted(num_correct_drafts_per_req)
+        p25 = float(ordered[max(0, (n - 1) // 4)])
+        zero_frac = sum(1 for v in ordered if v == 0) / n
+        eff = (1.0 - self.tail_weight) * batch_avg + self.tail_weight * p25
+        if zero_frac >= self.zero_externality_threshold:
+            eff = min(eff, p25)
+        return eff
 
     def update(self, num_correct_drafts_per_req: list[int]) -> bool:
         """Update EMA with observed accept lengths. Returns True if params changed.
@@ -186,12 +218,12 @@ class AdaptiveStepSlot:
             return False
 
         if self.current_steps > 0:
-            batch_avg = sum(num_correct_drafts_per_req) / len(
-                num_correct_drafts_per_req
-            )
+            eff_accept = self._effective_accept_len(num_correct_drafts_per_req)
             self.ema_accept_len = (
                 1 - self.ema_alpha
-            ) * self.ema_accept_len + self.ema_alpha * batch_avg
+            ) * self.ema_accept_len + self.ema_alpha * eff_accept
+        else:
+            self._zero_batches_waited += 1
 
         self._batch_count += 1
         if self._batch_count <= self.warmup_batches:
@@ -208,14 +240,19 @@ class AdaptiveStepSlot:
         current_idx = self.candidate_steps.index(old_steps)
         old_idx = current_idx
 
-        # Probe the smallest positive step after a zero-step nospec interval.
+        # Probe the smallest positive step after a zero-step nospec interval,
+        # with exponential backoff if previous probes immediately failed.
         if old_steps == 0:
+            required_wait = self.update_interval * self._zero_probe_backoff
+            if self._zero_batches_waited < required_wait:
+                return False
+            self._zero_batches_waited = 0
             current_idx = min(current_idx + 1, len(self.candidate_steps) - 1)
             target = self.candidate_steps[current_idx]
-            if target > 0 and self.ema_accept_len < 0:
-                # A slot initialized at steps=0 has no draft acceptance history;
-                # start the first positive-step probe from that step's neutral EMA.
-                self.ema_accept_len = float(target - 1)
+            if target > 0:
+                self._probed_from_zero = True
+                if self.ema_accept_len < 0:
+                    self.ema_accept_len = float(target - 1)
             return self._apply_target_steps(old_steps, target)
 
         # TODO: Consider limiting step changes to avoid overshooting.
@@ -254,6 +291,14 @@ class AdaptiveStepSlot:
 
     def _apply_target_steps(self, old_steps: int, target: int) -> bool:
         if target != old_steps:
+            if target == 0 and self._probed_from_zero:
+                self._zero_probe_backoff = min(self._zero_probe_backoff * 2, 8)
+                self._probed_from_zero = False
+            elif target > 0 and old_steps > 0:
+                self._zero_probe_backoff = 1
+                self._probed_from_zero = False
+            if target == 0:
+                self._zero_batches_waited = 0
             self.current_steps = target
             log_info_on_rank0(
                 logger,
@@ -261,13 +306,16 @@ class AdaptiveStepSlot:
                 f"(ema_accept_len={self.ema_accept_len:.2f})",
             )
             return True
+        if old_steps > 0 and self._probed_from_zero:
+            self._zero_probe_backoff = 1
+            self._probed_from_zero = False
         return False
 
 
 class AdaptiveSpeculativeParams:
-    """Routes ``batch_size`` to the correct per-BS slot.
+    """Routes ``(batch_size, total_ctx_tokens)`` to the correct per-load slot.
 
-    A slot is a per-BS configuration of adaptive step selection.
+    A slot is a per-load configuration of adaptive step selection.
     """
 
     def __init__(
@@ -279,6 +327,11 @@ class AdaptiveSpeculativeParams:
         self._bs_list: list[int] = sorted(bs_entries)
         self._slots: dict[int, AdaptiveStepSlot] = {}
         self._cuda_graph_bs: list[int] | None = None
+        self._ctx_threshold: int = int(cfg.get("ctx_threshold", 2048))
+        self._ctx_tokens_per_bs_equiv: int = int(
+            cfg.get("ctx_tokens_per_bs_equiv", 2048)
+        )
+        self._last_total_ctx_tokens: int = 0
 
         for bs, entry in sorted(bs_entries.items()):
             self._slots[bs] = AdaptiveStepSlot(
@@ -302,17 +355,28 @@ class AdaptiveSpeculativeParams:
     def set_cuda_graph_bs(self, cuda_graph_bs: list[int] | None) -> None:
         self._cuda_graph_bs = sorted(cuda_graph_bs) if cuda_graph_bs else None
 
-    def get_steps_for_batch(self, batch_size: int) -> int:
-        return self._route(batch_size).current_steps
+    def get_steps_for_batch(
+        self, batch_size: int, total_ctx_tokens: int = 0
+    ) -> int:
+        self._last_total_ctx_tokens = total_ctx_tokens
+        return self._route(batch_size, total_ctx_tokens=total_ctx_tokens).current_steps
 
     def on_verify_complete(
-        self, num_correct_drafts_per_req: list[int], batch_size: int
+        self,
+        num_correct_drafts_per_req: list[int],
+        batch_size: int,
+        total_ctx_tokens: int | None = None,
     ) -> int | None:
-        """Feed verify results to the matching BS slot's EMA.
+        """Feed verify results to the matching load slot's EMA.
 
         Returns the new step if a switch is warranted, else ``None``.
         """
-        params = self._route(batch_size)
+        ctx = (
+            self._last_total_ctx_tokens
+            if total_ctx_tokens is None
+            else total_ctx_tokens
+        )
+        params = self._route(batch_size, total_ctx_tokens=ctx)
         if params.update(num_correct_drafts_per_req):
             return params.current_steps
         return None
@@ -325,17 +389,35 @@ class AdaptiveSpeculativeParams:
         """
         if self._cuda_graph_bs is None:
             return None
+        # Any batch size can tighten downward into a higher-BS slot under long context,
+        # so steps belonging to higher-BS slots (e.g. 0, 1) must be capturable at smaller BS too.
         return [
             v
             for v in self._cuda_graph_bs
-            if step in self._slots[self._find_closest_bs(v)].candidate_steps
+            if any(
+                step in self._slots[bs].candidate_steps
+                for bs in self._bs_list
+                if bs >= self._find_closest_bs(v)
+            )
         ]
 
-    def _route(self, batch_size: int) -> AdaptiveStepSlot:
-        """Map *batch_size* → pad to CUDA-graph BS → closest slot."""
-        return self._slots[
-            self._find_closest_bs(self._pad_to_cuda_graph_bs(batch_size))
-        ]
+    def _route(
+        self, batch_size: int, total_ctx_tokens: int = 0
+    ) -> AdaptiveStepSlot:
+        """Map ``(batch_size, total_ctx_tokens)`` → effective load → closest slot."""
+        padded_bs = self._pad_to_cuda_graph_bs(batch_size)
+        eff_bs = padded_bs
+        if (
+            total_ctx_tokens > 0
+            and batch_size > 0
+            and self._ctx_tokens_per_bs_equiv > 0
+        ):
+            mean_ctx = total_ctx_tokens / batch_size
+            if mean_ctx > self._ctx_threshold:
+                eff_bs = padded_bs + int(
+                    total_ctx_tokens // self._ctx_tokens_per_bs_equiv
+                )
+        return self._slots[self._find_closest_bs(eff_bs)]
 
     def _pad_to_cuda_graph_bs(self, batch_size: int) -> int:
         if self._cuda_graph_bs is None:

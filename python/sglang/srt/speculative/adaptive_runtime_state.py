@@ -57,10 +57,15 @@ class AdaptiveSpecPolicy(Protocol):
 
     def set_cuda_graph_bs(self, cuda_graph_bs: list[int] | None) -> None: ...
 
-    def get_steps_for_batch(self, batch_size: int) -> int: ...
+    def get_steps_for_batch(
+        self, batch_size: int, total_ctx_tokens: int = 0
+    ) -> int: ...
 
     def on_verify_complete(
-        self, num_correct_drafts_per_req: list[int], batch_size: int
+        self,
+        num_correct_drafts_per_req: list[int],
+        batch_size: int,
+        total_ctx_tokens: int | None = None,
     ) -> int | None: ...
 
     def cuda_graph_bs_for_step(self, step: int) -> list[int] | None: ...
@@ -131,17 +136,26 @@ class AdaptiveController:
         # Start on the initial step.
         self._activate(self.worker.speculative_num_steps)
 
-    def activate_step_by_batch(self, batch_size: int) -> None:
-        target = self.params.get_steps_for_batch(batch_size)
+    def activate_step_by_batch(
+        self, batch_size: int, total_ctx_tokens: int = 0
+    ) -> None:
+        target = self.params.get_steps_for_batch(
+            batch_size, total_ctx_tokens=total_ctx_tokens
+        )
         if target != self.worker.speculative_num_steps:
             self._activate(target)
 
     def on_verify_complete(
-        self, num_correct_drafts_per_req: list[int], batch_size: int
+        self,
+        num_correct_drafts_per_req: list[int],
+        batch_size: int,
+        total_ctx_tokens: int | None = None,
     ) -> None:
         """Feed verify results; switch runtime state if the policy requests it."""
         new_step = self.params.on_verify_complete(
-            num_correct_drafts_per_req, batch_size
+            num_correct_drafts_per_req,
+            batch_size,
+            total_ctx_tokens=total_ctx_tokens,
         )
         if new_step is not None:
             self._activate(new_step)

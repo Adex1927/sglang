@@ -1821,7 +1821,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
                         batch, plan, on_publish, pp_proxy_tensors
                     )
         else:
-            self.activate_step_by_batch(batch.seq_lens.shape[0])
+            self.activate_step_by_batch(
+                batch.seq_lens.shape[0],
+                total_ctx_tokens=int(batch.seq_lens_sum or 0),
+            )
 
             if batch.spec_info is None:
                 capture_mode = (
@@ -2150,9 +2153,13 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 num_correct_drafts_per_req, batch_size=batch_size
             )
 
-    def activate_step_by_batch(self, batch_size: int) -> None:
+    def activate_step_by_batch(
+        self, batch_size: int, total_ctx_tokens: int = 0
+    ) -> None:
         if self.adaptive_controller is not None:
-            self.adaptive_controller.activate_step_by_batch(batch_size)
+            self.adaptive_controller.activate_step_by_batch(
+                batch_size, total_ctx_tokens=total_ctx_tokens
+            )
 
     # -- Adaptive speculative decoding protocol --
 
