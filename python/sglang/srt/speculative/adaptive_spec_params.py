@@ -190,7 +190,7 @@ class AdaptiveStepSlot:
         # Initialize EMA at current steps - 1 (neutral starting point)
         self.ema_accept_len = float(self.current_steps - 1)
         self._batch_count = 0
-        self._zero_probe_backoff = 1
+        self._zero_probe_backoff = 4
         self._zero_batches_waited = 0
         self._probed_from_zero = False
 
@@ -251,8 +251,10 @@ class AdaptiveStepSlot:
             target = self.candidate_steps[current_idx]
             if target > 0:
                 self._probed_from_zero = True
-                if self.ema_accept_len < 0:
-                    self.ema_accept_len = float(target - 1)
+                # Start slightly above the drop threshold (0.5 for target=1) so a healthy
+                # probe is not immediately evicted on its first EMA update.
+                if self.ema_accept_len < target - 0.4:
+                    self.ema_accept_len = float(target) - 0.4
             return self._apply_target_steps(old_steps, target)
 
         # TODO: Consider limiting step changes to avoid overshooting.
@@ -292,10 +294,10 @@ class AdaptiveStepSlot:
     def _apply_target_steps(self, old_steps: int, target: int) -> bool:
         if target != old_steps:
             if target == 0 and self._probed_from_zero:
-                self._zero_probe_backoff = min(self._zero_probe_backoff * 2, 8)
+                self._zero_probe_backoff = min(self._zero_probe_backoff * 2, 16)
                 self._probed_from_zero = False
             elif target > 0 and old_steps > 0:
-                self._zero_probe_backoff = 1
+                self._zero_probe_backoff = 4
                 self._probed_from_zero = False
             if target == 0:
                 self._zero_batches_waited = 0
