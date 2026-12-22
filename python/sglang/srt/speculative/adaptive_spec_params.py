@@ -52,6 +52,7 @@ DEFAULT_ADAPTIVE_CONFIG: dict[str, dict] = {
         "down_update_interval": 2,
         "initial_steps": 0,
         "zero_probe_initial_backoff": 8,
+        "tail_waste_cooldown_updates": 2,
     },
     "64": {
         "candidate_steps": [0],
@@ -188,6 +189,11 @@ class AdaptiveStepSlot:
         self._zero_probe_initial_backoff = int(
             cfg.get("zero_probe_initial_backoff", 4)
         )
+        self._tail_waste_cooldown_updates = int(
+            cfg.get("tail_waste_cooldown_updates", 0)
+        )
+        self._upshift_cooldown_remaining = 0
+        self._last_high_tail_waste = False
 
         slot_initial = cfg.get("initial_steps", initial_steps)
         if slot_initial in self.candidate_steps:
@@ -211,8 +217,9 @@ class AdaptiveStepSlot:
         ordered = sorted(num_correct_drafts_per_req)
         p25 = float(ordered[max(0, (n - 1) // 4)])
         zero_frac = sum(1 for v in ordered if v == 0) / n
+        self._last_high_tail_waste = zero_frac >= self.zero_externality_threshold
         eff = (1.0 - self.tail_weight) * batch_avg + self.tail_weight * p25
-        if zero_frac >= self.zero_externality_threshold:
+        if self._last_high_tail_waste:
             eff = min(eff, p25)
         return eff
 
@@ -284,14 +291,19 @@ class AdaptiveStepSlot:
                 break
 
         moved_down = current_idx < old_idx
-        if not moved_down and allow_step_up:
-            while current_idx < len(self.candidate_steps) - 1:
-                current_step = self.candidate_steps[current_idx]
-                rise_threshold = current_step - 0.5 + self.up_hysteresis
-                if self.ema_accept_len > rise_threshold:
-                    current_idx += 1
-                else:
-                    break
+        if moved_down and self._last_high_tail_waste and self._tail_waste_cooldown_updates > 0:
+            self._upshift_cooldown_remaining = self._tail_waste_cooldown_updates
+        elif not moved_down and allow_step_up:
+            if self._upshift_cooldown_remaining > 0:
+                self._upshift_cooldown_remaining -= 1
+            else:
+                while current_idx < len(self.candidate_steps) - 1:
+                    current_step = self.candidate_steps[current_idx]
+                    rise_threshold = current_step - 0.5 + self.up_hysteresis
+                    if self.ema_accept_len > rise_threshold:
+                        current_idx += 1
+                    else:
+                        break
 
         target = self.candidate_steps[current_idx]
         # EMA ceiling: only caps downward — never blocks step-ups, so the
