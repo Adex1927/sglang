@@ -136,6 +136,11 @@ class AdaptiveController:
         # Start on the initial step.
         self._activate(self.worker.speculative_num_steps)
 
+    def activate_step(self, speculative_num_steps: int) -> None:
+        """Activate a specific step tier if it differs from the worker's active tier."""
+        if speculative_num_steps != self.worker.speculative_num_steps:
+            self._activate(speculative_num_steps)
+
     def activate_step_by_batch(
         self, batch_size: int, total_ctx_tokens: int = 0
     ) -> None:
@@ -150,14 +155,20 @@ class AdaptiveController:
         num_correct_drafts_per_req: list[int],
         batch_size: int,
         total_ctx_tokens: int | None = None,
+        defer_activate: bool = False,
     ) -> None:
-        """Feed verify results; switch runtime state if the policy requests it."""
+        """Feed verify results; switch runtime state if the policy requests it.
+
+        When *defer_activate* is ``True`` (used under attention DP), only the
+        local slot EMA is updated; tier activation is deferred to the next
+        synchronized step consensus so all DP ranks switch atomically.
+        """
         new_step = self.params.on_verify_complete(
             num_correct_drafts_per_req,
             batch_size,
             total_ctx_tokens=total_ctx_tokens,
         )
-        if new_step is not None:
+        if new_step is not None and not defer_activate:
             self._activate(new_step)
 
     def _activate(self, speculative_num_steps: int) -> None:

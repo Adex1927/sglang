@@ -87,11 +87,6 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
             f"speculative_eagle_topk={cfg.speculative_eagle_topk} "
             "(only topk=1 is supported)"
         )
-    if attn_dp_enabled_of(resolved_view(server_args)):
-        return (
-            "attention DP is not supported "
-            "(adaptive tier decisions are not synchronized across DP ranks)"
-        )
     if resolved_view(server_args).enable_multi_layer_eagle:
         return (
             "enable_multi_layer_eagle=True is not supported "

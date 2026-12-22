@@ -1799,6 +1799,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ):
         self._wait_for_fused_hicache_load(batch)
+        if self.adaptive_controller is not None and get_parallel().attn_dp_enabled:
+            self._sync_dp_adaptive_step(batch)
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             if not (
                 batch.is_extend_in_batch and self.enable_dp_spec_prefill_coordination
@@ -1821,10 +1823,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
                         batch, plan, on_publish, pp_proxy_tensors
                     )
         else:
-            self.activate_step_by_batch(
-                batch.seq_lens.shape[0],
-                total_ctx_tokens=int(batch.seq_lens_sum or 0),
-            )
+            if not get_parallel().attn_dp_enabled:
+                self.activate_step_by_batch(
+                    batch.seq_lens.shape[0],
+                    total_ctx_tokens=int(batch.seq_lens_sum or 0),
+                )
 
             if batch.spec_info is None:
                 capture_mode = (
@@ -2150,8 +2153,37 @@ class EAGLEWorkerV2(BaseSpecWorker):
     ) -> None:
         if self.adaptive_controller is not None:
             self.adaptive_controller.on_verify_complete(
-                num_correct_drafts_per_req, batch_size=batch_size
+                num_correct_drafts_per_req,
+                batch_size=batch_size,
+                defer_activate=get_parallel().attn_dp_enabled,
             )
+
+    def _sync_dp_adaptive_step(self, batch: ScheduleBatch) -> None:
+        """Synchronize adaptive speculative depth across attention-DP ranks.
+
+        Each active decode rank proposes its local roofline/EMA step; idle and
+        prefill ranks abstain with a sentinel. A single CPU all-reduce (MIN)
+        over ``tp_group.cpu_group`` picks the safest shared depth so no loaded
+        rank is forced above its roofline tier and all DP ranks enter identical
+        draft/verify collectives.
+        """
+        sentinel = 1 << 20
+        if batch.forward_mode.is_decode() and not batch.forward_mode.is_idle():
+            local_step = self.adaptive_controller.params.get_steps_for_batch(
+                batch.seq_lens.shape[0],
+                total_ctx_tokens=int(batch.seq_lens_sum or 0),
+            )
+        else:
+            local_step = sentinel
+        vote = torch.tensor([local_step], dtype=torch.int64)
+        torch.distributed.all_reduce(
+            vote,
+            op=torch.distributed.ReduceOp.MIN,
+            group=get_parallel().tp_group.cpu_group,
+        )
+        consensus_step = int(vote.item())
+        if consensus_step < sentinel:
+            self.adaptive_controller.activate_step(consensus_step)
 
     def activate_step_by_batch(
         self, batch_size: int, total_ctx_tokens: int = 0
