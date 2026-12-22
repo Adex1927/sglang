@@ -29,17 +29,17 @@ DEFAULT_ADAPTIVE_CONFIG: dict[str, dict] = {
         "down_hysteresis": -0.25,
         "ceiling_coeff": 0,
         "tail_weight": 0.0,
-        "warmup_batches": 4,
-        "update_interval": 3,
+        "warmup_batches": 10,
+        "update_interval": 5,
     },
     "8": {
         "candidate_steps": [0, 1, 3],
         "up_hysteresis": 0.0,
-        "down_hysteresis": -0.15,
+        "down_hysteresis": -0.25,
         "ceiling_coeff": 0,
-        "tail_weight": 0.35,
-        "warmup_batches": 3,
-        "update_interval": 2,
+        "tail_weight": 0.0,
+        "warmup_batches": 10,
+        "update_interval": 5,
     },
     "32": {
         "candidate_steps": [0, 1],
@@ -47,9 +47,11 @@ DEFAULT_ADAPTIVE_CONFIG: dict[str, dict] = {
         "down_hysteresis": 0.0,
         "ceiling_coeff": 0,
         "tail_weight": 0.5,
-        "warmup_batches": 2,
-        "update_interval": 2,
+        "warmup_batches": 10,
+        "update_interval": 5,
+        "down_update_interval": 2,
         "initial_steps": 0,
+        "zero_probe_initial_backoff": 8,
     },
     "64": {
         "candidate_steps": [0],
@@ -172,6 +174,9 @@ class AdaptiveStepSlot:
 
         self.ema_alpha = cfg.get("ema_alpha", 0.3)
         self.update_interval = cfg.get("update_interval", 5)
+        self.down_update_interval = cfg.get(
+            "down_update_interval", self.update_interval
+        )
         self.warmup_batches = cfg.get("warmup_batches", 10)
         self.down_hysteresis = cfg.get("down_hysteresis", -0.25)
         self.up_hysteresis = cfg.get("up_hysteresis", 0.0)
@@ -179,6 +184,9 @@ class AdaptiveStepSlot:
         self.tail_weight = float(cfg.get("tail_weight", 0.0))
         self.zero_externality_threshold = float(
             cfg.get("zero_externality_threshold", 0.4)
+        )
+        self._zero_probe_initial_backoff = int(
+            cfg.get("zero_probe_initial_backoff", 4)
         )
 
         slot_initial = cfg.get("initial_steps", initial_steps)
@@ -190,7 +198,7 @@ class AdaptiveStepSlot:
         # Initialize EMA at current steps - 1 (neutral starting point)
         self.ema_accept_len = float(self.current_steps - 1)
         self._batch_count = 0
-        self._zero_probe_backoff = 4
+        self._zero_probe_backoff = self._zero_probe_initial_backoff
         self._zero_batches_waited = 0
         self._probed_from_zero = False
 
@@ -229,12 +237,18 @@ class AdaptiveStepSlot:
         if self._batch_count <= self.warmup_batches:
             return False
 
-        if (self._batch_count - self.warmup_batches) % self.update_interval != 0:
+        since_warmup = self._batch_count - self.warmup_batches
+        on_full_tick = since_warmup % self.update_interval == 0
+        on_down_tick = (
+            self.current_steps > 0
+            and since_warmup % self.down_update_interval == 0
+        )
+        if not (on_full_tick or on_down_tick):
             return False
 
-        return self._recompute_params()
+        return self._recompute_params(allow_step_up=on_full_tick)
 
-    def _recompute_params(self) -> bool:
+    def _recompute_params(self, allow_step_up: bool = True) -> bool:
         """Recompute steps from EMA. Returns True if params changed."""
         old_steps = self.current_steps
         current_idx = self.candidate_steps.index(old_steps)
@@ -270,7 +284,7 @@ class AdaptiveStepSlot:
                 break
 
         moved_down = current_idx < old_idx
-        if not moved_down:
+        if not moved_down and allow_step_up:
             while current_idx < len(self.candidate_steps) - 1:
                 current_step = self.candidate_steps[current_idx]
                 rise_threshold = current_step - 0.5 + self.up_hysteresis
@@ -294,10 +308,10 @@ class AdaptiveStepSlot:
     def _apply_target_steps(self, old_steps: int, target: int) -> bool:
         if target != old_steps:
             if target == 0 and self._probed_from_zero:
-                self._zero_probe_backoff = min(self._zero_probe_backoff * 2, 16)
+                self._zero_probe_backoff = min(self._zero_probe_backoff * 2, 32)
                 self._probed_from_zero = False
             elif target > 0 and old_steps > 0:
-                self._zero_probe_backoff = 4
+                self._zero_probe_backoff = self._zero_probe_initial_backoff
                 self._probed_from_zero = False
             if target == 0:
                 self._zero_batches_waited = 0
@@ -329,9 +343,9 @@ class AdaptiveSpeculativeParams:
         self._bs_list: list[int] = sorted(bs_entries)
         self._slots: dict[int, AdaptiveStepSlot] = {}
         self._cuda_graph_bs: list[int] | None = None
-        self._ctx_threshold: int = int(cfg.get("ctx_threshold", 2048))
+        self._ctx_threshold: int = int(cfg.get("ctx_threshold", 8192))
         self._ctx_tokens_per_bs_equiv: int = int(
-            cfg.get("ctx_tokens_per_bs_equiv", 2048)
+            cfg.get("ctx_tokens_per_bs_equiv", 8192)
         )
         self._last_total_ctx_tokens: int = 0
 
