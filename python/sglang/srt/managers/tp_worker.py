@@ -109,6 +109,14 @@ class BaseTpWorker(ABC):
         """No-op mirror of BaseSpecWorker's hook: PP+spec non-last stages
         process relayed spec results through a plain worker."""
 
+    def get_local_adaptive_step(self, batch: Optional[ScheduleBatch]) -> int:
+        """Return this rank's local adaptive step vote for DP MLP-sync gather."""
+        from sglang.srt.speculative.adaptive_runtime_state import (
+            DP_CONSENSUS_ABSTAIN_SENTINEL,
+        )
+
+        return DP_CONSENSUS_ABSTAIN_SENTINEL
+
     @property
     def last_shared_read_runner(self):
         # The runner that runs the step's LAST shared-buffer-reading phase --

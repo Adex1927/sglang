@@ -513,6 +513,14 @@ class BaseSpecWorker(ABC):
         """
         pass
 
+    def get_local_adaptive_step(self, batch: Optional[ScheduleBatch]) -> int:
+        """Return this rank's local adaptive step vote for DP MLP-sync gather."""
+        from sglang.srt.speculative.adaptive_runtime_state import (
+            DP_CONSENSUS_ABSTAIN_SENTINEL,
+        )
+
+        return DP_CONSENSUS_ABSTAIN_SENTINEL
+
     @property
     def has_bound_runtime(self) -> bool:
         """Whether a kernel build's runtime runs the decode round in place of

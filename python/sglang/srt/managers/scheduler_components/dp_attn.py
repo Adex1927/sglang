@@ -50,6 +50,9 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
+from sglang.srt.speculative.adaptive_runtime_state import (
+    DP_CONSENSUS_ABSTAIN_SENTINEL,
+)
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 if TYPE_CHECKING:
@@ -181,12 +184,15 @@ class MLPSyncBatchInfo:
     last_step_id: int = 0
     # This rank's interpreter is due a full collection (see DPFullGCVote).
     full_gc_vote: bool = False
+    # This rank's local adaptive speculative step proposal (or sentinel to abstain).
+    adaptive_spec_step: int = DP_CONSENSUS_ABSTAIN_SENTINEL
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
     any_health_check: bool = False
     any_shutting_down: bool = False
     any_full_gc_vote: bool = False
+    dp_adaptive_spec_step: Optional[int] = None
     sync_wait_seconds: float = 0.0
     global_num_tokens: list[int] = None
     global_num_tokens_for_logprob: list[int] = None
@@ -215,6 +221,7 @@ class MLPSyncBatchInfo:
                 self.drain_state,
                 self.last_step_id,
                 int(self.full_gc_vote),
+                self.adaptive_spec_step,
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -240,6 +247,7 @@ class MLPSyncBatchInfo:
                 DRAIN_STATE_NO_LISTENER,  # drain_state
                 0,  # last_step_id
                 0,  # full_gc_vote
+                DP_CONSENSUS_ABSTAIN_SENTINEL,  # adaptive_spec_step
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -259,6 +267,11 @@ class MLPSyncBatchInfo:
         self.any_health_check = self.is_health_check
         self.any_shutting_down = self.is_shutting_down
         self.any_full_gc_vote = self.full_gc_vote
+        self.dp_adaptive_spec_step = (
+            self.adaptive_spec_step
+            if self.adaptive_spec_step < DP_CONSENSUS_ABSTAIN_SENTINEL
+            else None
+        )
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
                 self.tp0_info_cpu[:, 5].tolist()
@@ -351,6 +364,12 @@ class MLPSyncBatchInfo:
         self.any_shutting_down = bool(tp0_info_cpu[:, 11].max())
         # Every rank's vote, not only each DP group's leading rank's.
         self.any_full_gc_vote = bool(global_info_cpu[..., 14].max())
+        min_adaptive_step = int(tp0_info_cpu[:, -2].min())
+        self.dp_adaptive_spec_step = (
+            min_adaptive_step
+            if min_adaptive_step < DP_CONSENSUS_ABSTAIN_SENTINEL
+            else None
+        )
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
@@ -400,6 +419,11 @@ def _update_gather_batch(
         batch.is_extend_in_batch = mlp_sync_info.is_extend_in_batch
         batch.tbo_split_seq_index = mlp_sync_info.tbo_split_seq_index
         batch.global_forward_mode = mlp_sync_info.global_forward_mode
+        batch.dp_adaptive_spec_step = mlp_sync_info.dp_adaptive_spec_step
+        batch.dp_adaptive_spec_step_synced = True
+    else:
+        batch.dp_adaptive_spec_step = None
+        batch.dp_adaptive_spec_step_synced = False
 
     # Check forward mode for cuda graph
     batch.can_run_decode_cuda_graph = mlp_sync_info.can_run_decode_cuda_graph
@@ -697,6 +721,7 @@ def prepare_mlp_sync_batch_raw(
     drain_column: Optional[DPDrainColumn] = None,
     step_counter: Optional[DPStepCounter] = None,
     full_gc_vote: Optional[DPFullGCVote] = None,
+    adaptive_spec_step: int = DP_CONSENSUS_ABSTAIN_SENTINEL,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -821,6 +846,7 @@ def prepare_mlp_sync_batch_raw(
         drain_state=drain_column.local if drain_column is not None else 0,
         last_step_id=step_counter.last if step_counter is not None else 0,
         full_gc_vote=full_gc_vote is not None and full_gc_vote.local,
+        adaptive_spec_step=adaptive_spec_step,
     )
 
     if num_dp_ranks == 1:
@@ -948,6 +974,10 @@ class SchedulerDPAttnAdapter:
     # after a gather in which any rank voted (see DPFullGCVote).
     get_full_gc_vote: Callable[[], bool] = lambda: False
     on_full_gc_vote: Optional[Callable[[], object]] = None
+    # This rank's adaptive speculative step vote (or DP_CONSENSUS_ABSTAIN_SENTINEL).
+    get_adaptive_spec_step: Callable[[Optional[ScheduleBatch]], int] = (
+        lambda _batch: DP_CONSENSUS_ABSTAIN_SENTINEL
+    )
     # Set once a gather carried this rank's own shutdown vote.
     shutdown_vote_sent: DPShutdownVoteSent = field(
         default_factory=DPShutdownVoteSent, init=False
@@ -1000,6 +1030,7 @@ class SchedulerDPAttnAdapter:
             drain_column=drain_column,
             step_counter=self.step_counter,
             full_gc_vote=full_gc_vote,
+            adaptive_spec_step=self.get_adaptive_spec_step(local_batch),
         )
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)

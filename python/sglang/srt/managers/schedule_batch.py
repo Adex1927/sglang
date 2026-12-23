@@ -639,6 +639,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     dp_spec_prefill_coordination_metadata: Optional[tuple] = None
     dp_spec_prefill_coordination_applied: bool = False
     dp_spec_prefill_coordination_prefills: Optional[List[bool]] = None
+    dp_adaptive_spec_step: Optional[int] = None
+    dp_adaptive_spec_step_synced: bool = False
 
     # For DP attention
     is_extend_in_batch: bool = False
@@ -2023,6 +2025,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             dp_spec_prefill_coordination_metadata=self.dp_spec_prefill_coordination_metadata,
             dp_spec_prefill_coordination_applied=self.dp_spec_prefill_coordination_applied,
             dp_spec_prefill_coordination_prefills=self.dp_spec_prefill_coordination_prefills,
+            dp_adaptive_spec_step=self.dp_adaptive_spec_step,
+            dp_adaptive_spec_step_synced=self.dp_adaptive_spec_step_synced,
             global_num_tokens=self.global_num_tokens,
             global_num_tokens_for_logprob=self.global_num_tokens_for_logprob,
             can_run_decode_cuda_graph=self.can_run_decode_cuda_graph,

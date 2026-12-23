@@ -319,7 +319,7 @@ class TestBatchSizeRouting(CustomTestCase):
         self.assertEqual(params.cuda_graph_bs_for_step(7), [1, 8])
         self.assertEqual(params.cuda_graph_bs_for_step(3), [1, 4, 8])
 
-    def test_adaptive_unsupported_reason_allows_attn_dp_and_guards_elastic_ep(self):
+    def test_adaptive_unsupported_reason_allows_attn_dp_and_elastic_ep(self):
         from types import SimpleNamespace
         from unittest.mock import patch
 
@@ -343,17 +343,10 @@ class TestBatchSizeRouting(CustomTestCase):
                 "sglang.srt.speculative.adaptive_spec_params.resolved_view",
                 side_effect=lambda x: x,
             ),
-            patch(
-                "sglang.srt.speculative.adaptive_spec_params.attn_dp_enabled_of",
-                return_value=True,
-            ),
         ):
             self.assertIsNone(adaptive_unsupported_reason(_make_args()))
-            self.assertIn(
-                "elastic EP",
-                adaptive_unsupported_reason(
-                    _make_args(elastic_ep_backend="mooncake")
-                ),
+            self.assertIsNone(
+                adaptive_unsupported_reason(_make_args(elastic_ep_backend="mooncake"))
             )
             self.assertIn(
                 "topk",

@@ -13,7 +13,6 @@ from functools import cached_property
 from typing import TYPE_CHECKING
 
 from sglang.srt.arg_groups.model_override_base import resolved_view, resolving_view
-from sglang.srt.runtime_context import attn_dp_enabled_of
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import log_info_on_rank0
 
@@ -73,14 +72,6 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
         return (
             f"speculative_eagle_topk={cfg.speculative_eagle_topk} "
             "(only topk=1 is supported)"
-        )
-    if (
-        attn_dp_enabled_of(resolved_view(server_args))
-        and resolved_view(server_args).elastic_ep_backend is not None
-    ):
-        return (
-            "attention DP with elastic EP is not supported "
-            "(adaptive DP consensus uses tp_group.cpu_group)"
         )
     if resolved_view(server_args).enable_multi_layer_eagle:
         return (

@@ -2183,8 +2183,36 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 executed_steps=executed_steps,
             )
 
+    def get_local_adaptive_step(self, batch: Optional[ScheduleBatch]) -> int:
+        """Return this rank's local adaptive step vote for DP MLP-sync gather."""
+        from sglang.srt.speculative.adaptive_runtime_state import (
+            DP_CONSENSUS_ABSTAIN_SENTINEL,
+        )
+
+        if (
+            self.adaptive_controller is not None
+            and batch is not None
+            and batch.forward_mode.is_decode()
+            and not batch.forward_mode.is_idle()
+        ):
+            return self.adaptive_controller.params.get_steps_for_batch(
+                batch.batch_size()
+            )
+        return DP_CONSENSUS_ABSTAIN_SENTINEL
+
     def _sync_dp_adaptive_step(self, batch: ScheduleBatch) -> None:
-        """Synchronize adaptive speculative depth across attention-DP ranks."""
+        """Synchronize adaptive speculative depth across attention-DP ranks.
+
+        Uses the consensus step already gathered in ``MLPSyncBatchInfo`` (zero
+        extra collectives, Elastic-EP safe) when available; falls back to a
+        single CPU ``all_reduce(MIN)`` only when called without MLP-sync metadata.
+        """
+        if getattr(batch, "dp_adaptive_spec_step_synced", False):
+            consensus_step = getattr(batch, "dp_adaptive_spec_step", None)
+            if consensus_step is not None:
+                self.adaptive_controller.activate_step(consensus_step)
+            return
+
         cpu_group = get_parallel().tp_group.cpu_group
 
         def _all_reduce_min(local_vote: int) -> int:

@@ -960,5 +960,53 @@ class TestSyncRowExchangeGloo(CustomTestCase):
                     self.assertEqual(step_ids, [10 * r + round_idx for r in range(sub)])
 
 
+class TestMLPSyncAdaptiveSpecStep(CustomTestCase):
+    def test_adaptive_spec_step_column_and_elastic_fallback(self):
+        from sglang.srt.speculative.adaptive_runtime_state import (
+            DP_CONSENSUS_ABSTAIN_SENTINEL,
+        )
+
+        info = dp_attn.MLPSyncBatchInfo(
+            num_dp_ranks=2,
+            tp_size=1,
+            cp_size=1,
+            num_tokens=4,
+            num_tokens_for_logprob=4,
+            can_run_decode_cuda_graph=True,
+            can_run_draft_cuda_graph=True,
+            can_run_prefill_cuda_graph=False,
+            is_extend_in_batch=False,
+            local_can_run_tbo=True,
+            local_forward_mode=ForwardMode.DECODE.value,
+            adaptive_spec_step=3,
+        )
+        local = info._get_local_tensor(device="cpu")
+        fallback = info._get_fallback_tensor(device="cpu")
+        self.assertEqual(local[-2].item(), 3)
+        # Retired / absent Elastic-EP slots abstain from MIN consensus.
+        self.assertEqual(fallback[-2].item(), DP_CONSENSUS_ABSTAIN_SENTINEL)
+        # departure_pending remains the last column.
+        self.assertEqual(local.numel(), fallback.numel())
+
+        info.finalize_local()
+        self.assertEqual(info.dp_adaptive_spec_step, 3)
+
+        abstain_info = dp_attn.MLPSyncBatchInfo(
+            num_dp_ranks=1,
+            tp_size=1,
+            cp_size=1,
+            num_tokens=0,
+            num_tokens_for_logprob=0,
+            can_run_decode_cuda_graph=True,
+            can_run_draft_cuda_graph=True,
+            can_run_prefill_cuda_graph=False,
+            is_extend_in_batch=False,
+            local_can_run_tbo=True,
+            local_forward_mode=ForwardMode.IDLE.value,
+        )
+        abstain_info.finalize_local()
+        self.assertIsNone(abstain_info.dp_adaptive_spec_step)
+
+
 if __name__ == "__main__":
     unittest.main()
